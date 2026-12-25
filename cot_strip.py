@@ -3,14 +3,19 @@
 """Chain-of-Thought Stripping · Local adapter for the Responses API."""
 
 import argparse
+import hmac
 import http.client
 import json
+import logging
 import os
+import tempfile
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from urllib.parse import urlsplit
 from urllib.request import HTTPErrorProcessor, Request, build_opener
 
 CHECKPOINT_TYPES = ("compaction", "compaction_summary", "context_compaction")
+LOGGER = logging.getLogger("cot_strip")
 
 
 def prepare_input(path: str, payload: bytes) -> tuple[bytes, int]:
@@ -76,13 +81,27 @@ class ReturnStatus(HTTPErrorProcessor):
 
 
 class RelayServer(ThreadingHTTPServer):
-    def __init__(self, port: int, upstream: str):
+    def __init__(self, port: int, upstream: str, dump_dir=None):
         self.upstream = upstream.rstrip("/")
+        self.dump_dir = dump_dir
+        self.log_key = os.urandom(32)
         super().__init__(("127.0.0.1", port), RelayHandler)
 
 
 class RelayHandler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
+
+    def log_message(self, format, *args):
+        # The built-in access log includes query strings, which can contain secrets.
+        pass
+
+    def record(self, status, removed):
+        credential = self.headers.get("Authorization")
+        tag = "missing"
+        if credential:
+            tag = hmac.digest(self.server.log_key, credential.encode(), "sha256").hex()[:12]
+        LOGGER.info("%s %s http=%d removed=%d auth=%s",
+                    self.command, self.path.partition("?")[0], status, removed, tag)
 
     def do_GET(self):
         self.forward(None)
@@ -107,6 +126,14 @@ class RelayHandler(BaseHTTPRequestHandler):
         removed = 0
         if self.headers.get("Content-Encoding", "identity").lower() == "identity":
             body, removed = prepare_input(self.path, body)
+        if self.server.dump_dir:
+            try:
+                with tempfile.NamedTemporaryFile(
+                    dir=self.server.dump_dir, prefix="cot_strip-", suffix=".body", delete=False
+                ) as snapshot:
+                    snapshot.write(body)
+            except OSError:
+                LOGGER.warning("Could not save the request body")
         self.forward(body, removed)
 
     def forward(self, payload, removed=0):
@@ -126,10 +153,12 @@ class RelayHandler(BaseHTTPRequestHandler):
         try:
             response = build_opener(ReturnStatus()).open(request, timeout=timeout)
         except (OSError, http.client.HTTPException, ValueError):
+            self.record(502, removed)
             self.send_error(502, "Upstream connection failed")
             return
 
         with response:
+            self.record(response.status, removed)
             self.send_response_only(response.status)
             for name, value in end_to_end(response.headers):
                 self.send_header(name, value)
@@ -174,7 +203,15 @@ def main():
         parser.error("the upstream cannot be the local listener")
 
     try:
-        with RelayServer(args.port, args.upstream) as server:
+        logging.basicConfig(
+            level=logging.INFO,
+            format="%(asctime)s %(message)s",
+            filename=os.getenv("LOG") or None,
+        )
+        dump_dir = os.getenv("DUMP_DIR")
+        if dump_dir:
+            Path(dump_dir).mkdir(mode=0o700, parents=True, exist_ok=True)
+        with RelayServer(args.port, args.upstream, dump_dir) as server:
             print(f"Chain-of-Thought Stripping listening at http://127.0.0.1:{args.port}/v1", flush=True)
             server.serve_forever()
     except KeyboardInterrupt:
