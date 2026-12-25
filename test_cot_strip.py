@@ -4,6 +4,8 @@
 import http.client
 import json
 import os
+import socket
+import struct
 import threading
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -94,13 +96,13 @@ class ForwardingTests(unittest.TestCase):
         self.addCleanup(local.stop)
         self.gateway = ThreadingHTTPServer(("127.0.0.1", 0), Gateway)
         self.gateway.release = threading.Event()
-        proxy = RelayServer(0, f"http://127.0.0.1:{self.gateway.server_port}")
-        for server in (self.gateway, proxy):
+        self.proxy = RelayServer(0, f"http://127.0.0.1:{self.gateway.server_port}")
+        for server in (self.gateway, self.proxy):
             thread = threading.Thread(target=server.serve_forever, args=(0.02,), daemon=True)
             thread.start()
             self.addCleanup(server.server_close)
             self.addCleanup(server.shutdown)
-        self.client = http.client.HTTPConnection("127.0.0.1", proxy.server_port, timeout=2)
+        self.client = http.client.HTTPConnection("127.0.0.1", self.proxy.server_port, timeout=2)
         self.addCleanup(self.client.close)
         self.addCleanup(self.gateway.release.set)
 
@@ -120,10 +122,46 @@ class ForwardingTests(unittest.TestCase):
         self.assertNotIn("secret", str(logs.output))
 
     def test_early_eof_does_not_look_like_a_complete_response(self):
-        self.client.request("GET", "/truncated")
-        response = self.client.getresponse()
-        with self.assertRaises(http.client.IncompleteRead):
-            response.read()
+        with self.assertLogs("cot_strip", "WARNING") as logs:
+            self.client.request("GET", "/truncated")
+            response = self.client.getresponse()
+            with self.assertRaises(http.client.IncompleteRead):
+                response.read()
+        self.assertIn("43 bytes missing", logs.output[0])
+
+    def test_keep_alive_reset_closes_only_the_client_connection(self):
+        finished = threading.Event()
+        shutdown = self.proxy.shutdown_request
+
+        def finish(request):
+            shutdown(request)
+            finished.set()
+
+        with patch.object(self.proxy, "shutdown_request", finish), \
+                patch.object(self.proxy, "handle_error") as unhandled:
+            with socket.create_connection(self.proxy.server_address, timeout=2) as conn:
+                conn.sendall(b"GET /v1/models HTTP/1.1\r\nHost: localhost\r\n\r\n")
+                with http.client.HTTPResponse(conn) as response:
+                    response.begin()
+                    self.assertEqual(response.status, 401)
+                    response.read()
+                # Force an RST while the proxy waits for another request line.
+                conn.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+            self.assertTrue(finished.wait(2))
+            unhandled.assert_not_called()
+
+        self.client.request("GET", "/v1/models", headers={"Authorization": "Bearer local-test"})
+        self.assertEqual(json.load(self.client.getresponse()), {"data": []})
+
+    def test_upstream_reset_after_headers_is_reported_as_an_incomplete_stream(self):
+        with patch.object(http.client.HTTPResponse, "read1", side_effect=ConnectionResetError), \
+                self.assertLogs("cot_strip", "WARNING") as logs:
+            self.client.request("GET", "/v1/models?example=secret")
+            response = self.client.getresponse()
+            with self.assertRaises(http.client.IncompleteRead):
+                response.read()
+        self.assertIn("Upstream stream interrupted (ConnectionResetError)", logs.output[0])
+        self.assertNotIn("secret", str(logs.output))
 
     def test_first_event_arrives_before_the_gateway_finishes(self):
         body = b'{"input":[{"type":"reasoning","id":"rs","encrypted_content":"old"}]}'
