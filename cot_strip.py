@@ -154,7 +154,7 @@ class RelayHandler(BaseHTTPRequestHandler):
             response = build_opener(ReturnStatus()).open(request, timeout=timeout)
         except (OSError, http.client.HTTPException, ValueError):
             self.record(502, removed)
-            self.send_error(502, "Upstream connection failed")
+            self.send_gateway_error()
             return
 
         with response:
@@ -169,11 +169,24 @@ class RelayHandler(BaseHTTPRequestHandler):
             self.end_headers()
             self.stream_body(response)
 
+    def send_gateway_error(self):
+        error = {"type": "upstream_error", "message": "Could not reach the configured gateway"}
+        payload = json.dumps({"error": error}).encode()
+        self.send_response(502)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(payload)))
+        self.end_headers()
+        self.wfile.write(payload)
+
     def stream_body(self, response):
         try:
             while chunk := response.read1(64 * 1024):
                 size = f"{len(chunk):x}\r\n".encode("ascii")
                 self.wfile.write(size + chunk + b"\r\n")
+            # read1() may return EOF before the advertised Content-Length.
+            if response.length:
+                self.close_connection = True
+                return
             self.wfile.write(b"0\r\n\r\n")
         except (OSError, http.client.HTTPException):
             # Once the status has gone out, a truncated stream must stay incomplete.
@@ -192,10 +205,10 @@ def main():
         parser.error("provide an upstream URL or set UPSTREAM")
     try:
         url = urlsplit(args.upstream)
-        port = url.port or (443 if url.scheme == "https" else 80)
+        port = url.port if url.port is not None else (443 if url.scheme == "https" else 80)
     except ValueError:
         parser.error("invalid upstream URL")
-    if url.scheme not in ("http", "https") or not url.hostname or url.username is not None:
+    if not port or url.scheme not in ("http", "https") or not url.hostname or url.username is not None:
         parser.error("use an HTTP(S) URL without embedded credentials")
     if url.query or url.fragment:
         parser.error("the upstream URL cannot include a query or fragment")

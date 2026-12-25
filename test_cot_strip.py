@@ -61,6 +61,12 @@ class Gateway(BaseHTTPRequestHandler):
         pass
 
     def do_GET(self):
+        if self.path == "/truncated":
+            self.send_response(200)
+            self.send_header("Content-Length", "50")
+            self.end_headers()
+            self.wfile.write(b"partial")
+            return
         authenticated = self.headers.get("Authorization") == "Bearer local-test"
         self.send_response(200 if authenticated else 401)
         self.send_header("Content-Type", "application/json")
@@ -112,6 +118,12 @@ class ForwardingTests(unittest.TestCase):
         self.assertEqual(tags[-1], "missing")
         self.assertNotIn("local-test", str(logs.output))
         self.assertNotIn("secret", str(logs.output))
+
+    def test_early_eof_does_not_look_like_a_complete_response(self):
+        self.client.request("GET", "/truncated")
+        response = self.client.getresponse()
+        with self.assertRaises(http.client.IncompleteRead):
+            response.read()
 
     def test_first_event_arrives_before_the_gateway_finishes(self):
         body = b'{"input":[{"type":"reasoning","id":"rs","encrypted_content":"old"}]}'
