@@ -5,6 +5,8 @@
 import json
 from urllib.parse import urlsplit
 
+CHECKPOINT_TYPES = ("compaction", "compaction_summary", "context_compaction")
+
 
 def prepare_input(path: str, payload: bytes) -> tuple[bytes, int]:
     """Remove references that only the original upstream can resolve."""
@@ -26,6 +28,9 @@ def prepare_input(path: str, payload: bytes) -> tuple[bytes, int]:
         for item in history:
             if not isinstance(item, dict):
                 continue
+            # A checkpoint carries the conversation itself, including its sealed payload.
+            if item.get("type") in CHECKPOINT_TYPES:
+                continue
             for field in tuple(item):
                 if field == "id" or field.startswith("encrypted"):
                     del item[field]
@@ -33,4 +38,6 @@ def prepare_input(path: str, payload: bytes) -> tuple[bytes, int]:
 
     if not removed:
         return payload, 0
-    return json.dumps(request, separators=(",", ":")).encode(), removed
+    return json.dumps(request, ensure_ascii=False, separators=(",", ":")).encode(
+        "utf-8", errors="backslashreplace"
+    ), removed
