@@ -2,8 +2,10 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 """Chain-of-Thought Stripping · Local adapter for the Responses API."""
 
+import argparse
 import http.client
 import json
+import os
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlsplit
 from urllib.request import HTTPErrorProcessor, Request, build_opener
@@ -147,3 +149,39 @@ class RelayHandler(BaseHTTPRequestHandler):
         except (OSError, http.client.HTTPException):
             # Once the status has gone out, a truncated stream must stay incomplete.
             self.close_connection = True
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("port", nargs="?", type=int, default=os.getenv("PORT", "18081"))
+    parser.add_argument("upstream", nargs="?", default=os.getenv("UPSTREAM"),
+                        help="gateway URL before /v1 (or set UPSTREAM)")
+    args = parser.parse_args()
+    if not 1 <= args.port <= 65535:
+        parser.error("port must be between 1 and 65535")
+    if not args.upstream:
+        parser.error("provide an upstream URL or set UPSTREAM")
+    try:
+        url = urlsplit(args.upstream)
+        port = url.port or (443 if url.scheme == "https" else 80)
+    except ValueError:
+        parser.error("invalid upstream URL")
+    if url.scheme not in ("http", "https") or not url.hostname or url.username is not None:
+        parser.error("use an HTTP(S) URL without embedded credentials")
+    if url.query or url.fragment:
+        parser.error("the upstream URL cannot include a query or fragment")
+    if url.hostname in ("localhost", "127.0.0.1") and port == args.port:
+        parser.error("the upstream cannot be the local listener")
+
+    try:
+        with RelayServer(args.port, args.upstream) as server:
+            print(f"Chain-of-Thought Stripping listening at http://127.0.0.1:{args.port}/v1", flush=True)
+            server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    except OSError as error:
+        parser.exit(1, f"Cannot start Chain-of-Thought Stripping: {error}\n")
+
+
+if __name__ == "__main__":
+    main()
