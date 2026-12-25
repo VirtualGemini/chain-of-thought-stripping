@@ -91,6 +91,14 @@ class RelayServer(ThreadingHTTPServer):
 class RelayHandler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
+    def handle_one_request(self):
+        # Keep-alive resets can happen before the next request has a method or path.
+        try:
+            super().handle_one_request()
+        except (ConnectionResetError, ConnectionAbortedError, BrokenPipeError) as error:
+            self.close_connection = True
+            LOGGER.debug("Client disconnected (%s)", type(error).__name__)
+
     def log_message(self, format, *args):
         # The built-in access log includes query strings, which can contain secrets.
         pass
@@ -152,7 +160,9 @@ class RelayHandler(BaseHTTPRequestHandler):
         timeout = 600 if self.command == "POST" else 60
         try:
             response = build_opener(ReturnStatus()).open(request, timeout=timeout)
-        except (OSError, http.client.HTTPException, ValueError):
+        except (OSError, http.client.HTTPException, ValueError) as error:
+            reason = getattr(error, "reason", error)
+            LOGGER.warning("Upstream connection failed (%s)", type(reason).__name__)
             self.record(502, removed)
             self.send_gateway_error()
             return
@@ -179,18 +189,23 @@ class RelayHandler(BaseHTTPRequestHandler):
         self.wfile.write(payload)
 
     def stream_body(self, response):
-        try:
-            while chunk := response.read1(64 * 1024):
-                size = f"{len(chunk):x}\r\n".encode("ascii")
-                self.wfile.write(size + chunk + b"\r\n")
-            # read1() may return EOF before the advertised Content-Length.
-            if response.length:
+        while True:
+            try:
+                chunk = response.read1(64 * 1024)
+            except (OSError, http.client.HTTPException) as error:
+                LOGGER.warning("Upstream stream interrupted (%s)", type(error).__name__)
                 self.close_connection = True
                 return
-            self.wfile.write(b"0\r\n\r\n")
-        except (OSError, http.client.HTTPException):
-            # Once the status has gone out, a truncated stream must stay incomplete.
+            if not chunk:
+                break
+            size = f"{len(chunk):x}\r\n".encode("ascii")
+            self.wfile.write(size + chunk + b"\r\n")
+        # An early EOF must not be acknowledged as a complete chunked response.
+        if response.length:
+            LOGGER.warning("Upstream stream ended early (%d bytes missing)", response.length)
             self.close_connection = True
+            return
+        self.wfile.write(b"0\r\n\r\n")
 
 
 def main():
