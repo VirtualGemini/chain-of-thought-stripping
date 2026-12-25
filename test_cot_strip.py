@@ -1,10 +1,15 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 """Regression checks using only synthetic requests and loopback sockets."""
 
+import http.client
 import json
+import os
+import threading
 import unittest
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from unittest.mock import patch
 
-from cot_strip import prepare_input
+from cot_strip import RelayServer, prepare_input
 
 
 class ReplayTests(unittest.TestCase):
@@ -49,3 +54,73 @@ class ReplayTests(unittest.TestCase):
         ]:
             with self.subTest(path=path, body=body):
                 self.assertEqual(prepare_input(path, body), (body, 0))
+
+
+class Gateway(BaseHTTPRequestHandler):
+    def log_message(self, format, *args):
+        pass
+
+    def do_GET(self):
+        authenticated = self.headers.get("Authorization") == "Bearer local-test"
+        self.send_response(200 if authenticated else 401)
+        self.send_header("Content-Type", "application/json")
+        self.end_headers()
+        self.wfile.write(b'{"data":[]}' if authenticated else b'{"error":"denied"}')
+
+    def do_POST(self):
+        self.server.received = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        self.server.auth = self.headers.get("Authorization")
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.send_header("x-codex-turn-state", "routing-token")
+        self.send_header("Connection", "close, x-local-only")
+        self.send_header("x-local-only", "private")
+        self.end_headers()
+        self.wfile.write(b"data: first\n\n")
+        self.server.release.wait(5)
+        self.wfile.write(b"data: last\n\n")
+
+
+class ForwardingTests(unittest.TestCase):
+    def setUp(self):
+        local = patch.dict(os.environ, {"no_proxy": "*"})
+        local.start()
+        self.addCleanup(local.stop)
+        self.gateway = ThreadingHTTPServer(("127.0.0.1", 0), Gateway)
+        self.gateway.release = threading.Event()
+        proxy = RelayServer(0, f"http://127.0.0.1:{self.gateway.server_port}")
+        for server in (self.gateway, proxy):
+            thread = threading.Thread(target=server.serve_forever, args=(0.02,), daemon=True)
+            thread.start()
+            self.addCleanup(server.server_close)
+            self.addCleanup(server.shutdown)
+        self.client = http.client.HTTPConnection("127.0.0.1", proxy.server_port, timeout=2)
+        self.addCleanup(self.client.close)
+        self.addCleanup(self.gateway.release.set)
+
+    def test_model_list_and_unauthorized_body(self):
+        with self.assertLogs("cot_strip", "INFO") as logs:
+            for key, status in [("local-test", 200), ("local-test", 200), ("invalid", 401), ("", 401)]:
+                headers = {"Authorization": f"Bearer {key}"} if key else {}
+                self.client.request("GET", "/v1/models?example=secret", headers=headers)
+                response = self.client.getresponse()
+                self.assertEqual(response.status, status)
+                self.assertEqual(json.load(response), {"data": []} if status == 200 else {"error": "denied"})
+        tags = [line.rsplit("auth=", 1)[1] for line in logs.output]
+        self.assertEqual(tags[0], tags[1])
+        self.assertNotEqual(tags[0], tags[2])
+        self.assertEqual(tags[-1], "missing")
+        self.assertNotIn("local-test", str(logs.output))
+        self.assertNotIn("secret", str(logs.output))
+
+    def test_first_event_arrives_before_the_gateway_finishes(self):
+        body = b'{"input":[{"type":"reasoning","id":"rs","encrypted_content":"old"}]}'
+        self.client.request("POST", "/v1/responses", body, {"Authorization": "Bearer local-test"})
+        response = self.client.getresponse()
+        self.assertEqual(self.gateway.received, {"input": [{"type": "reasoning"}]})
+        self.assertEqual(self.gateway.auth, "Bearer local-test")
+        self.assertEqual(response.getheader("x-codex-turn-state"), "routing-token")
+        self.assertIsNone(response.getheader("x-local-only"))
+        self.assertEqual(response.readline(), b"data: first\n")
+        self.gateway.release.set()
+        self.assertEqual(response.read(), b"\ndata: last\n\n")
